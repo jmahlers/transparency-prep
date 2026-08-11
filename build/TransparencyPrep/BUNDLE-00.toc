@@ -1,0 +1,3 @@
+([('TransparencyPrep',
+   '/Users/jeff/coding/art_wafer_contrast/dist/TransparencyPrep',
+   'EXECUTABLE')],)
