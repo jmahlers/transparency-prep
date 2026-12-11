@@ -1,18 +1,12 @@
-# Builds the Windows .exe on a Windows runner, so you do not need a Windows
-# machine.  Put this file at .github/workflows/build-windows.yml in a repo
-# containing transparency_prep.py and build.py, then push.
-#
-# The finished exe appears under the run's Artifacts section, and tagging a
-# commit v1.0 (or similar) also attaches it to a GitHub Release you can link
-# to instead of emailing a 36 MB attachment.
-
 name: Build Windows exe
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
-  workflow_dispatch:          # adds a "Run workflow" button in the Actions tab
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   windows:
@@ -43,10 +37,5 @@ jobs:
         with:
           name: TransparencyPrep-windows
           path: dist/TransparencyPrep.exe
+          if-no-files-found: error
           retention-days: 90
-
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/TransparencyPrep.exe

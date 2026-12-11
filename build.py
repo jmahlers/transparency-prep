@@ -9,7 +9,7 @@ build.py - package transparency_prep.py as a standalone application
 
 PyInstaller cannot cross-compile.  Run this on Windows to get a .exe, on macOS
 to get a .app.  If you have no Windows machine, use the GitHub Actions workflow
-in build-windows.yml instead - it builds the .exe on a Windows runner for free.
+in .github/workflows/build-windows.yml instead - it builds the .exe on a Windows runner.
 """
 
 import argparse

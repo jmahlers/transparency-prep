@@ -6,16 +6,26 @@ Transparency Prep
 Batch tone-curve compensation for images destined for transparency film masks.
 
 The litho process does not respond evenly across the tonal range, so the file
-is pre-distorted to compensate.  One control does it:
+is pre-distorted to compensate.  Two curves are on offer:
 
-    out = in ** gamma
+    linearize   out = S-inverse(in)     the measured process, undone
+    gamma       out = in ** gamma       a manual dial
 
-At gamma 2.0 that gives 50% -> 25%, 80% -> 64%, 100% -> 100%: midtones drop
-into shadow detail, highlights get the steepest slope, and white stays white.
+Linearize is the default.  It inverts the response actually measured off
+wafers (see plot_reflectance.py and msmts/): the wafer comes out darker than
+asked for through the midtones, so the file is lightened by the amount the
+process will take back. The full measured inverse maps 50% to 64% and
+80% to 75%.
 
-Because the curve arrives at white on its own, tones just below white behave
-predictably - 254 comes out at 253, and the largest step anywhere in the curve
-is 2 levels.  Nothing is special-cased near the top.
+Gamma is the older manual control.  At 2.0 it gives 50% -> 25%, 80% -> 64% -
+note this pushes midtones the opposite way from the measurement.
+
+Optional tone centering moves the median of each image's opaque midrange
+pixels to the measured response midpoint before printing with Linearize.
+
+Both curves are anchored at both ends, so pure black and pure white are fixed
+points. By default, Linearize keeps near-black areas dark, blends into the
+correction through the darkest 30% of source tones, and reduces midtone lift.
 
 Transparent areas always print clear.
 
@@ -33,6 +43,7 @@ import os
 import queue
 import sys
 import threading
+import zlib
 from functools import lru_cache
 from pathlib import Path
 
@@ -52,9 +63,17 @@ APP_NAME = "Transparency Prep"
 CONFIG_PATH = Path.home() / ".transparency_prep.json"
 EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 PREVIEW_PX = 340
+# The histogram is sampled from a bigger decode than the on-screen picture.
+# At 340 px a bin holds only ~340 pixels, so counting noise alone puts a 5%
+# ripple on the trace and dither looks far worse than it is in the real file.
+HIST_PX = 1000
 
 DEFAULTS = {
     "folder": "",
+    "advanced": False,
+    "exposures": {},
+    "curve": "linearize",
+    "protect_shadows": True,
     "gamma": 2.0,
     "grayscale": False,
     "invert": False,
@@ -62,10 +81,13 @@ DEFAULTS = {
     "fmt": "PNG",
     "sheet": True,
     "page": "Letter",
-    "sheet_dpi": "Auto",
+    "sheet_dpi": "1200",
     "sheet_fmt": "PDF",
     "sheet_names": True,
     "test_pattern": False,
+    "dither": True,
+    "depth": 8,
+    "mirror": True,
 }
 
 # Panel colors set explicitly, so the app reads the same under light or dark
@@ -80,6 +102,86 @@ MUTED = "#8b959e"
 # ----------------------------------------------------------------------------
 # Curve
 # ----------------------------------------------------------------------------
+
+# Measured process response, fitted in plot_reflectance.py from the wedge in
+# msmts/.  Normalized wafer reflectance against fraction white u follows
+#
+#     S(u) = u**a / (u**a + c * (1-u)**a)
+#
+# with a = 2.93, c = 5.70 over 550-700 nm: RMS residual 0.040 across 11 steps,
+# against 0.019 repeatability.  S(0) = 0 and S(1) = 1 for any a and c, so the
+# inverse is anchored too.  a is the steepness, c places the half-way point -
+# here at 64% white rather than 50%, which is why midtones need lightening.
+MEASURED_FIT = (2.931, 5.699)
+
+
+def fit_params(settings):
+    """The (a, c) in force - the measured pair unless overridden."""
+    a, c = MEASURED_FIT
+    return (float(settings.get("fit_a") or a), float(settings.get("fit_c") or c))
+
+
+def curve_mode(settings):
+    """'linearize' or 'gamma', falling back to the default on anything else."""
+    mode = str(settings.get("curve") or DEFAULTS["curve"]).lower()
+    return mode if mode in ("linearize", "gamma") else DEFAULTS["curve"]
+
+
+def inverse_response(y, a, c):
+    """Fraction white to print for a wanted normalized output y.  Inverts S."""
+    if y <= 0.0:
+        return 0.0
+    if y >= 1.0:
+        return 1.0
+    r = (c * y / (1.0 - y)) ** (1.0 / a)
+    return r / (1.0 + r)
+
+
+def smoothstep(x):
+    x = min(1.0, max(0.0, x))
+    return x * x * (3.0 - 2.0 * x)
+
+
+def protected_tone(source, corrected):
+    """Ease out of near-black and reduce the lift through the middle."""
+    # Take up to 4.5 percentage points off the corrected tone. The reduction
+    # fades out at black and white, and the mapping remains monotone.
+    corrected -= 0.18 * corrected * (1.0 - corrected)
+    dark = source * smoothstep(source / 0.10)
+    weight = smoothstep((source - 0.03) / (0.30 - 0.03))
+    return min(corrected, dark + weight * (corrected - dark))
+
+
+@lru_cache(maxsize=32)
+def linearize_lut(a, c, invert=False, levels=256, pivot=None, protect_shadows=True):
+    """Lookup table for the measured response, undone.
+
+    Where the gamma curve is a guess at the process, this is the process read
+    back off the wafer and turned round: ask for 50% and the wafer returns 20%,
+    so print 64% instead and the wafer returns the 50% that was asked for.
+
+    Near black, the measured inverse lifts even the lowest nonzero codes
+    substantially. Shadow protection trades some modeled shadow separation
+    for darker print settings in this part of the range.
+    """
+    top = levels - 1
+    if pivot is not None and invert:
+        pivot = 1.0 - pivot
+    lut = []
+    for v in range(levels):
+        x = v / top
+        if invert:
+            x = 1.0 - x
+        source = x
+        if pivot is not None:
+            # Shift the odds so pivot maps to 0.5 and both ends stay fixed.
+            x = x * (1.0 - pivot) / (x * (1.0 - pivot) + (1.0 - x) * pivot)
+        corrected = inverse_response(x, a, c)
+        if protect_shadows:
+            corrected = protected_tone(source, corrected)
+        lut.append(int(round(corrected * top)))
+    return tuple(lut)
+
 
 @lru_cache(maxsize=32)
 def curve_lut(gamma, invert=False, levels=256):
@@ -149,7 +251,16 @@ def make_lut(settings, invert=False, levels=256):
     pts = settings.get("points")
     if pts:
         return points_lut(tuple(tuple(p) for p in pts), invert, levels)
-    return curve_lut(float(settings.get("gamma", 2.0)), invert, levels)
+    if curve_mode(settings) == "gamma":
+        return curve_lut(float(settings.get("gamma", 2.0)), invert, levels)
+    pivot = settings.get("tone_pivot") if tone_center_enabled(settings) else None
+    return linearize_lut(*fit_params(settings), invert, levels, pivot,
+                         settings.get("protect_shadows", DEFAULTS["protect_shadows"]))
+
+
+def tone_center_enabled(settings):
+    return bool(settings.get("center_tones") and curve_mode(settings) == "linearize"
+                and not settings.get("points"))
 
 
 # ----------------------------------------------------------------------------
@@ -174,21 +285,140 @@ def flatten(img):
     return Image.composite(img, Image.new(img.mode, img.size, (255, 255, 255)), alpha)
 
 
-def remap(img, settings, invert=False, grayscale=False):
-    """Apply the transfer curve.  Transparent areas always come out clear."""
-    img, alpha = split_alpha(img)
-    if img.mode == "P":
-        img = img.convert("RGB")
-    deep = img.mode in ("I;16", "I;16B", "I;16L", "I", "F")
+@lru_cache(maxsize=32)
+def exposure_lut(stops, levels):
+    """Multiply linear-light values by 2**stops and return sRGB codes."""
+    gain = 2.0 ** stops
+    top = levels - 1
+    lut = []
+    for code in range(levels):
+        x = code / top
+        light = x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4
+        light = min(1.0, light * gain)
+        x = 12.92 * light if light <= 0.0031308 else 1.055 * light ** (1 / 2.4) - 0.055
+        lut.append(round(x * top))
+    return tuple(lut)
 
-    if deep and HAVE_NUMPY:
+
+def apply_exposure(img, stops):
+    if not stops:
+        return img
+    if HAVE_NUMPY and img.mode in ("I;16", "I;16B", "I;16L", "I", "F"):
+        values = np.asarray(img, dtype=np.float64)
+        levels = 65536 if img.mode.startswith("I;16") or values.max() > 255 else 256
+        codes = np.rint(np.clip(values, 0, levels - 1)).astype(np.int32)
+        lut = np.asarray(exposure_lut(stops, levels),
+                         dtype=np.uint16 if levels == 65536 else np.uint8)
+        return Image.fromarray(lut[codes])
+    color, alpha = split_alpha(img)
+    if color.mode not in ("L", "RGB"):
+        color = color.convert("RGB")
+    adjusted = color.point(list(exposure_lut(stops, 256)) * len(color.getbands()))
+    if alpha is not None:
+        adjusted.putalpha(alpha)
+    return adjusted
+
+
+def deep_gray_codes(img):
+    values = np.asarray(img, dtype=np.float64)
+    peak = 65535.0 if img.mode.startswith("I;16") or values.max() > 255 else 255.0
+    return np.rint(np.clip(values / peak, 0, 1) * 255).astype(np.uint8)
+
+
+def tone_pivot(img):
+    """Median grayscale in the 5–95% band, with clear and solid areas excluded."""
+    color, alpha = split_alpha(img)
+    if HAVE_NUMPY and color.mode in ("I;16", "I;16B", "I;16L", "I", "F"):
+        codes = deep_gray_codes(color)
+        histogram = np.bincount(codes.ravel(), minlength=256)
+    else:
+        mask = alpha.point([0] * 128 + [255] * 128) if alpha is not None else None
+        histogram = color.convert("L").histogram(mask=mask)
+    lower, upper = 13, 242
+    count = sum(histogram[lower:upper + 1])
+    if not count or count < 0.05 * sum(histogram):
+        return None
+    first, second = (count - 1) // 2, count // 2
+    cumulative = 0
+    for code in range(lower, upper + 1):
+        cumulative += histogram[code]
+        if first < cumulative:
+            if second < cumulative:
+                return code / 255.0
+            next_code = next(i for i in range(code + 1, upper + 1) if histogram[i])
+            return (code + next_code) / 510.0
+
+
+def _float_curve(x, settings, invert=False):
+    """Evaluate the transfer curve in floating point, x in 0..1."""
+    lut = np.asarray(make_lut(settings, invert, 65536), dtype=np.float64) / 65535.0
+    idx = np.clip(np.rint(x * 65535.0), 0, 65535).astype(np.int32)
+    return lut[idx]
+
+
+def _quantise(a, levels, dither, rng):
+    """Round to `levels` codes, optionally with triangular dither.
+
+    An 8-bit curve whose slope exceeds 1 has to skip output codes: that is the
+    comb in the histogram, and no amount of smoothing the curve can remove it.
+    Dither of +/-1 LSB decorrelates the rounding error so the skipped codes get
+    filled, trading the comb for noise well under one level.
+
+    Values sitting exactly on a rail are pinned rather than dithered, or black
+    artwork would pick up stray 1s and clear film stray 254s - visible speckle
+    on a mask, and no gain, since neither rail can be part of a gradient.
+    """
+    top = levels - 1
+    v = a * top
+    if dither and rng is not None:
+        noise = rng.random(v.shape) - rng.random(v.shape)
+        interior = (a > 0.0) & (a < 1.0)
+        v = v + noise * interior
+    return np.clip(np.rint(v), 0, top)
+
+
+def remap(img, settings, invert=False, grayscale=False, depth=8, dither=False,
+          seed=None):
+    """Apply the transfer curve.  Transparent areas always come out clear.
+
+    depth is 8 or 16; dither applies only at 8-bit.  Both need numpy, and
+    without it the plain 8-bit lookup is used.  16-bit output is grayscale,
+    since that is the only 16-bit mode Pillow can store and masks are
+    monochrome anyway.
+    """
+    if tone_center_enabled(settings):
+        if "tone_pivot" not in settings:
+            settings = dict(settings, tone_pivot=tone_pivot(img))
+        if img.mode == "CMYK":
+            img = img.convert("RGB")
+    img, alpha = split_alpha(img)
+    deep = img.mode in ("I;16", "I;16B", "I;16L", "I", "F")
+    if not deep and img.mode not in ("L", "RGB"):
+        img = img.convert("RGB")
+    if tone_center_enabled(settings) and not deep and (grayscale or depth == 16):
+        img = img.convert("L")
+
+    if HAVE_NUMPY and (deep or depth == 16 or dither):
         arr = np.asarray(img).astype(np.float64)
-        peak = 65535.0 if arr.max() > 255 else 255.0
-        idx = np.clip(np.rint(arr / peak * 65535.0), 0, 65535).astype(np.int32)
-        out = np.asarray(make_lut(settings, invert, 65536), dtype=np.uint16)[idx]
-        if grayscale and out.ndim == 3:
-            out = (out @ np.array([0.299, 0.587, 0.114])).astype(np.uint16)
-        return Image.fromarray(out)
+        peak = 65535.0 if deep and (img.mode.startswith("I;16") or arr.max() > 255) else 255.0
+        src = np.clip(arr / peak, 0.0, 1.0)
+        out = _float_curve(src, settings, invert)
+        if out.ndim == 3 and (grayscale or depth == 16):
+            out = out @ np.array([0.299, 0.587, 0.114])
+        if alpha is not None:
+            # Composite before quantising: partial alpha blends in full
+            # precision, and fully transparent pixels land exactly on the rail
+            # so they are pinned rather than dithered.
+            a = np.asarray(alpha).astype(np.float64) / 255.0
+            if out.ndim == 3:
+                a = a[..., None]
+            out = out * a + (0.0 if invert else 1.0) * (1.0 - a)
+        levels = 65536 if depth == 16 else 256
+        use_dither = bool(dither) and depth == 8
+        rng = np.random.default_rng(seed) if use_dither else None
+        q = _quantise(out, levels, use_dither, rng)
+        return Image.fromarray(q.astype(np.uint16) if depth == 16
+                               else q.astype(np.uint8))
 
     if deep:
         img = img.convert("L")  # no numpy: drop to 8-bit rather than fail
@@ -208,6 +438,17 @@ def remap(img, settings, invert=False, grayscale=False):
                             clear if out.mode == "L" else (clear, clear, clear))
         out = Image.composite(out, backing, alpha)
     return out
+
+
+def mirror_lr(img):
+    """Left-right mirror.
+
+    The film is laid toner-side down against the wafer, which reverses it, so
+    the file has to be reversed first for the exposure to come out the right
+    way round.  Applied only at the point of writing a file, so everything
+    upstream stays in reading order.
+    """
+    return img.transpose(Image.FLIP_LEFT_RIGHT)
 
 
 def find_images(folder):
@@ -232,6 +473,11 @@ GAP_MIN_IN = 0.35      # never crowd the squares closer than this
 GAP_MAX_IN = 1.00      # past this the separation stops buying anything
 COLS = ROWS = 2        # 2 x 2 to a page
 MAX_PAGE_BYTES = 700_000_000   # keep one page raster inside sane memory
+
+# Canon imageRUNNER ADVANCE DX C5860i: writing resolution 1200 x 1200 dpi,
+# 256 tones, transparency feedable from either cassette or the MP tray.
+# Copy margins are 4.0 mm top and 2.5 mm elsewhere, so MARGIN_IN clears them.
+ENGINE_DPI = 1200
 
 
 def sheet_layout(page, dpi, margin=MARGIN_IN, gap=None):
@@ -335,11 +581,19 @@ def pad_square(img, clear=255):
     return square
 
 
-def sheet_dpi_for(tiles, requested, page):
-    """Pick a resolution that neither upsamples the art nor exhausts memory."""
+def sheet_dpi_for(tiles, requested, page, test_pattern=False):
+    """Pick a resolution that neither upsamples the art nor exhausts memory.
+
+    With a test pattern in the run the floor is the engine's native resolution:
+    the line-pair blocks are drawn in whole printer pixels, so rendering them
+    at 300 dpi would put the finest block at 85um instead of 21um and throw
+    away the part of the range worth measuring.
+    """
     if requested == "Auto":
         native = max((max(t.size) for _, t in tiles), default=1800)
         dpi = min(1200, max(300, int(round(native / TILE_IN / 100.0) * 100)))
+        if test_pattern:
+            dpi = max(dpi, ENGINE_DPI)
     else:
         dpi = int(requested)
     # Budget in bytes, not pixels: a grayscale page costs a third of a colour
@@ -363,11 +617,20 @@ def sheet_memory_note(tiles, page, dpi):
     return None
 
 
+# Reference tiles are read on the toner side while setting the job up, so they
+# are never mirrored - the same reasoning as the orientation guides.
+NO_MIRROR_TILES = {"print-settings.png"}
+
+
 def build_sheets(tiles, page="Letter", dpi=600, invert=False, show_names=True,
-                 margin=MARGIN_IN, gap=None):
+                 margin=MARGIN_IN, gap=None, mirrored=False):
     """Lay square tiles 2x2 on pages, with orientation guides and crop marks.
 
     tiles is a list of (name, square image).  Returns a list of page images.
+
+    With mirrored, each artwork tile is flipped left to right for toner-side
+    down contact. Tile positions stay fixed, and the settings card, guides,
+    and filenames remain readable from the toner side.
     """
     from PIL import ImageDraw
 
@@ -413,6 +676,8 @@ def build_sheets(tiles, page="Letter", dpi=600, invert=False, show_names=True,
             art = tile.convert(mode) if tile.mode != mode else tile
             if art.size != (tile_px, tile_px):
                 art = art.resize((tile_px, tile_px), Image.LANCZOS)
+            if mirrored and name not in NO_MIRROR_TILES:
+                art = mirror_lr(art)
             page_img.paste(art, (sx, sy))
 
             for x, y, dx, dy in ((sx, sy, -1, -1), (sr, sy, 1, -1),
@@ -437,6 +702,22 @@ def build_sheets(tiles, page="Letter", dpi=600, invert=False, show_names=True,
                 nt = nt.convert(mode) if mode != "L" else nt
                 page_img.paste(nt, (sr - nt.width, sb + (gut_px - nt.height) // 2))
 
+        if mirrored:
+            # Guides, filenames and this banner are deliberately NOT mirrored.
+            # Reading them the right way round is what tells you the toner side
+            # is facing you; once the film is turned over they read reversed,
+            # which is the confirmation that it is emulsion-down on the wafer.
+            band = _text_tile("ARTWORK MIRRORED \u00b7 GUIDES READ NORMALLY ON "
+                              "THE TONER SIDE", px(0.070))
+            limit = page_w - 2 * px(0.4)
+            if band.width > limit:
+                k = limit / band.width
+                band = band.resize((int(band.width * k), int(band.height * k)),
+                                   Image.LANCZOS)
+            if mode != "L":
+                band = band.convert(mode)
+            page_img.paste(band, (int(page_w / 2 - band.width / 2),
+                                  int(page_h - px(0.30))))
         pages.append(page_img)
     return pages
 
@@ -463,10 +744,15 @@ def save_sheets(pages, out_dir, dpi, fmt="PDF"):
 # Exposure test pattern
 # ----------------------------------------------------------------------------
 
-WEDGE_STEPS = 21               # 0, 5, 10 ... 100 percent ink
-WEDGE_COLS = 7
+# The wedge is what gets measured, so it is sized for a reflectance probe
+# rather than for how many steps will fit: 11 patches on two rows of six leave
+# each one about 9 x 13 mm, where 21 patches on three rows of seven left 8 x 9.
+# Ten percent between steps is coarser than the process can resolve at either
+# end anyway - see msmts/.
+WEDGE_STEPS = 11               # 0, 10, 20 ... 100 percent ink
+WEDGE_COLS = 6                 # 6 then 5; a short second row beats small patches
+WEDGE_STEP = 100 // (WEDGE_STEPS - 1)
 HATCH_PX = (1, 2, 3, 4, 6, 8, 12, 16)   # line widths, in printer pixels
-COMBINED_STEPS = 11            # coarser wedge, so both curves fit on one square
 WAFER_INSET_IN = 0.05          # keep ink this far inside the wafer edge
 
 
@@ -536,9 +822,9 @@ def make_test_pattern(size_px, dpi, lut=None, curve_desc=None):
 
     # Height of everything, so the stack can be centred and get the widest chords.
     wedge_rows = -(-WEDGE_STEPS // WEDGE_COLS)
-    ph, plab = px(0.34), px(0.056)
-    bh, blab = px(0.26), px(0.054)
-    rh = px(0.20)
+    ph, plab = px(0.52), px(0.052)
+    bh, blab = px(0.20), px(0.050)
+    rh = px(0.18)
     total = (px(0.100) + px(0.020) + px(0.068) + px(0.030)
              + px(0.058) + px(0.014) + wedge_rows * (ph + px(0.010) + plab + px(0.010))
              + px(0.020) + px(0.056) + px(0.012) + 2 * (bh + px(0.010) + blab + px(0.010))
@@ -560,7 +846,7 @@ def make_test_pattern(size_px, dpi, lut=None, curve_desc=None):
             i = r * WEDGE_COLS + c
             if i >= WEDGE_STEPS:
                 break
-            v = int(round(255 * (1 - i * 5 / 100.0)))
+            v = int(round(255 * (1 - i * WEDGE_STEP / 100.0)))
             d.rectangle([wx + c * pw, y, wx + (c + 1) * pw - 1, y + ph - 1],
                         fill=lut[v] if lut is not None else v)
         y += ph + px(0.010)
@@ -568,7 +854,7 @@ def make_test_pattern(size_px, dpi, lut=None, curve_desc=None):
             i = r * WEDGE_COLS + c
             if i >= WEDGE_STEPS:
                 break
-            tile = _text_tile(f"{i * 5}", plab)
+            tile = _text_tile(f"{i * WEDGE_STEP}", plab)
             im.paste(tile, (int(wx + c * pw + pw / 2 - tile.width / 2), int(y)))
         y += plab + px(0.010)
 
@@ -627,18 +913,173 @@ def make_test_pattern(size_px, dpi, lut=None, curve_desc=None):
 def curve_label(settings):
     """Short human description of the curve in force."""
     if settings.get("points"):
-        return "measured curve"
-    return f"gamma {float(settings.get('gamma', 2.0)):.2f}"
+        return "curve from points"
+    if curve_mode(settings) == "gamma":
+        return f"gamma {float(settings.get('gamma', 2.0)):.2f}"
+    a, c = fit_params(settings)
+    return f"linearized · a {a:.2f}, c {c:.2f}"
 
 
 def make_combined_pattern(size_px, dpi, settings):
-    """Both curves on one 3-inch wafer, so a single exposure answers the question.
+    """Both curves on one 3-inch wafer, mirrored about the centre line.
 
-    Stripped down to what the comparison needs: an 11-step wedge and a ramp for
-    each curve, stacked.  The line pairs appear once rather than twice, because
-    the curve is anchored at both ends and so cannot alter pure black or pure
-    white - the hatching is identical either way.  Everything stays inside the
-    inscribed circle.
+    The layout is symmetric outward from the middle: the two step wedges meet
+    at the centre so patch n of one curve sits directly against patch n of the
+    other, the continuous ramps sit outside them, and the line-pair blocks
+    flank the whole stack.  A difference between the curves then shows up as a
+    break in the symmetry, which the eye finds without measuring anything.
+
+    The hatching is drawn on both flanks even though the curves cannot change
+    it - anchored at both ends, neither curve touches pure black or pure white.
+    Repeating it puts a resolution check at each end of the wafer instead, and
+    keeps the two halves mirror images.  Everything stays inside the inscribed
+    circle.
+    """
+    from PIL import ImageDraw
+
+    im = Image.new("L", (size_px, size_px), 255)
+    d = ImageDraw.Draw(im)
+    px = lambda inches: max(1, int(round(inches * dpi)))
+    inset = px(WAFER_INSET_IN)
+    _draw_wafer_edge(d, size_px, dpi)
+    cx = size_px / 2.0
+    cy = size_px // 2
+
+    def span(y0, h):
+        return _circle_span(size_px, y0, y0 + h, inset)
+
+    def text(s, y0, h):
+        tile = _text_tile(s, h)
+        _, w = span(y0, tile.height)
+        if tile.width > w and w > 0:
+            k = w / tile.width
+            tile = tile.resize((max(1, int(tile.width * k)),
+                                max(1, int(tile.height * k))), Image.LANCZOS)
+        im.paste(tile, (int(cx - tile.width / 2), int(y0)))
+
+    def wedge(y0, h, lut):
+        """The 11 discrete patches.  Returns the geometry so labels can line up."""
+        _, ww = span(y0, h)
+        pw = int(ww) // WEDGE_STEPS
+        x0 = int(cx - pw * WEDGE_STEPS / 2)
+        for c in range(WEDGE_STEPS):
+            v = int(round(255 * (1 - c * WEDGE_STEP / 100.0)))
+            d.rectangle([x0 + c * pw, y0, x0 + (c + 1) * pw - 1, y0 + h - 1],
+                        fill=lut[v] if lut is not None else v)
+        return x0, pw
+
+    def wedge_labels(y0, h, x0, pw):
+        for c in range(WEDGE_STEPS):
+            tile = _text_tile(f"{c * WEDGE_STEP}", h)
+            im.paste(tile, (int(x0 + c * pw + pw / 2 - tile.width / 2), int(y0)))
+
+    def ramp(y0, h, lut):
+        x0, w = span(y0, h)
+        x0, w = int(x0), int(w)
+        for i in range(w):
+            v = int(round(255 * (1 - i / max(1, w - 1))))
+            d.rectangle([x0 + i, y0, x0 + i, y0 + h - 1],
+                        fill=lut[v] if lut is not None else v)
+
+    def hatch(y0, h, vertical):
+        _, hw = span(y0, h)
+        n = len(HATCH_PX)
+        bw = int(hw) // n
+        x0 = int(cx - bw * n / 2)
+        inner = bw - px(0.016)
+        for i, w in enumerate(HATCH_PX):
+            bx = x0 + i * bw
+            if vertical:
+                for k in range(0, inner, 2 * w):
+                    d.rectangle([bx + k, y0, min(bx + k + w - 1, bx + inner - 1),
+                                 y0 + h - 1], fill=0)
+            else:
+                for k in range(0, h, 2 * w):
+                    d.rectangle([bx, y0 + k, bx + inner - 1,
+                                 min(y0 + k + w - 1, y0 + h - 1)], fill=0)
+        return x0, bw, inner
+
+    def hatch_labels(y0, h, x0, bw, inner):
+        for i, w in enumerate(HATCH_PX):
+            tile = _text_tile(f"{w / dpi * 25400:.0f}", h)
+            im.paste(tile, (int(x0 + i * bw + inner / 2 - tile.width / 2), int(y0)))
+
+    # ---- layout, measured outward from the centre line ---------------------
+    # One list drives both halves, which is what keeps them mirror images.
+    plan = (("wedge", px(0.34), px(0.010)),
+            ("plab",  px(0.052), px(0.014)),
+            ("head",  px(0.056), px(0.016)),
+            ("ramp",  px(0.22), px(0.016)),
+            ("blab",  px(0.050), px(0.008)),
+            ("hatch", px(0.24), px(0.010)),
+            ("hhead", px(0.050), 0))
+    at = {}
+    dist = px(0.012)                 # clearance from the centre line itself
+    for kind, h, gap in plan:
+        at[kind] = (dist, h)
+        dist += h + gap
+    core = dist
+
+    def top(kind):
+        off, h = at[kind]
+        return int(cy - off - h), h
+
+    def bottom(kind):
+        off, h = at[kind]
+        return int(cy + off), h
+
+    # ---- the mirror axis ---------------------------------------------------
+    rule = max(1, px(0.004))
+    ax0, aw = _circle_span(size_px, cy - rule, cy + rule, inset)
+    d.rectangle([int(ax0), cy - rule // 2, int(ax0 + aw) - 1,
+                 cy - rule // 2 + rule - 1], fill=0)
+
+    # ---- both halves -------------------------------------------------------
+    lut_b = list(make_lut(settings))
+    for place, lut, heading, vertical in (
+            (top, None, "A · UNCOMPENSATED · gamma 1.00", True),
+            (bottom, lut_b, f"B · COMPENSATED · {curve_label(settings)}",
+             False)):
+        y, h = place("wedge")
+        wx, pw = wedge(y, h, lut)
+        y, h = place("plab")
+        wedge_labels(y, h, wx, pw)
+        y, h = place("head")
+        text(heading, y, h)
+        y, h = place("ramp")
+        ramp(y, h, lut)
+        y, h = place("hatch")
+        hx, bw, inner = hatch(y, h, vertical)
+        y, h = place("blab")
+        hatch_labels(y, h, hx, bw, inner)
+        y, h = place("hhead")
+        text("LINE PAIRS · µm · "
+             + ("vertical" if vertical else "horizontal"), y, h)
+
+    # ---- title and footer, outside the symmetric core ----------------------
+    title_h, foot_h = px(0.085), px(0.048)
+    text("EXPOSURE TEST · COMBINED",
+         cy - core - px(0.050) - title_h, title_h)
+    text(f"{dpi} dpi · 3″ wafer · A uncompensated, "
+         f"B {curve_label(settings)}", cy + core + px(0.050), foot_h)
+    return im
+
+
+PRINTER_NOTES = [
+    ("Media type", "Transparency"),
+    ("Color mode", "Black and White (K only)"),
+    ("Resolution", "1200 dpi"),
+    ("Color adjustment", "None / off"),
+    ("Toner save", "Off"),
+    ("Scaling", "100%, do not fit to page"),
+]
+
+
+def make_settings_card(size_px, dpi):
+    """A 3-inch card of the driver settings, printed with the sheet.
+
+    These are the settings that silently ruin a mask rather than obviously
+    failing, so they travel with the film instead of living in someone's head.
     """
     from PIL import ImageDraw
 
@@ -648,82 +1089,39 @@ def make_combined_pattern(size_px, dpi, settings):
     inset = px(WAFER_INSET_IN)
     _draw_wafer_edge(d, size_px, dpi)
 
-    def span(y0, h):
-        return _circle_span(size_px, y0, y0 + h, inset)
+    rows = PRINTER_NOTES
+    lh = px(0.105)
+    total = px(0.10) + px(0.030) + px(0.058) + px(0.040) + len(rows) * lh \
+        + px(0.040) + 3 * px(0.070)
+    y = (size_px - total) // 2
 
-    def text(s, height_in, y0):
-        tile = _text_tile(s, px(height_in))
-        x0, w = span(y0, tile.height)
+    def line(s, h, yy, frac=0.5):
+        tile = _text_tile(s, px(h))
+        x0, w = _circle_span(size_px, yy, yy + tile.height, inset)
         if tile.width > w and w > 0:
             k = w / tile.width
             tile = tile.resize((max(1, int(tile.width * k)),
                                 max(1, int(tile.height * k))), Image.LANCZOS)
-        im.paste(tile, (int(size_px / 2 - tile.width / 2), int(y0)))
+        x = x0 + frac * w - (tile.width / 2 if frac == 0.5 else 0)
+        im.paste(tile, (int(max(0, min(size_px - tile.width, x))), int(yy)))
         return tile.height
 
-    ph, plab, rh, bh, blab = px(0.40), px(0.058), px(0.26), px(0.46), px(0.058)
-    band_h = (px(0.060) + px(0.014) + ph + px(0.010) + plab + px(0.012)
-              + rh)
-    total = (px(0.095) + px(0.026) + band_h + px(0.026) + px(0.026) + band_h
-             + px(0.026) + px(0.056) + px(0.012) + bh + px(0.010) + blab
-             + px(0.016) + px(0.050))
-    y = (size_px - total) // 2
+    y += line("PRINT SETTINGS", 0.10, y) + px(0.030)
+    y += line("Canon iR-ADV DX C5860i", 0.058, y) + px(0.040)
 
-    def band(heading, lut, yy):
-        yy += text(heading, 0.060, yy) + px(0.014)
-        wx, ww = span(yy, ph + px(0.008) + plab)
-        pw = int(ww) // COMBINED_STEPS
-        wx = int(size_px / 2 - pw * COMBINED_STEPS / 2)
-        for c in range(COMBINED_STEPS):
-            v = int(round(255 * (1 - c * 10 / 100.0)))
-            d.rectangle([wx + c * pw, yy, wx + (c + 1) * pw - 1, yy + ph - 1],
-                        fill=lut[v] if lut is not None else v)
-        yy += ph + px(0.010)
-        for c in range(COMBINED_STEPS):
-            tile = _text_tile(f"{c * 10}", plab)
-            im.paste(tile, (int(wx + c * pw + pw / 2 - tile.width / 2), int(yy)))
-        yy += plab + px(0.012)
-        rx, rw = span(yy, rh)
-        rx, rw = int(rx), int(rw)
-        for i in range(rw):
-            v = int(round(255 * (1 - i / max(1, rw - 1))))
-            d.rectangle([rx + i, yy, rx + i, yy + rh - 1],
-                        fill=lut[v] if lut is not None else v)
-        return yy + rh
+    x0, w = _circle_span(size_px, y, y + len(rows) * lh, inset)
+    for label, value in rows:
+        lt = _text_tile(label, px(0.052))
+        vt = _text_tile(value, px(0.052))
+        im.paste(lt, (int(x0), int(y)))
+        im.paste(vt, (int(x0 + w - vt.width), int(y)))
+        y += lh
+    y += px(0.030)
 
-    y += text("EXPOSURE TEST \u00b7 COMBINED", 0.095, y) + px(0.026)
-    y = band("A \u00b7 UNCOMPENSATED \u00b7 gamma 1.00", None, y) + px(0.026)
-    rx, rw = span(y, px(0.004))
-    d.rectangle([int(rx), y, int(rx + rw) - 1, y + max(1, px(0.004)) - 1], fill=0)
-    y += px(0.026)
-    y = band(f"B \u00b7 COMPENSATED \u00b7 {curve_label(settings)}",
-             list(make_lut(settings)), y) + px(0.026)
-
-    # ---- line pairs, shared: identical under either curve -------------------
-    y += text("LINE PAIRS \u00b7 \u00b5m \u00b7 upper half vertical, "
-              "lower half horizontal", 0.056, y) + px(0.012)
-    hx, hw = span(y, bh + px(0.008) + blab)
-    n = len(HATCH_PX)
-    bw = int(hw) // n
-    hx = int(size_px / 2 - bw * n / 2)
-    inner = bw - px(0.016)
-    half = bh // 2
-    for i, w in enumerate(HATCH_PX):
-        bx = hx + i * bw
-        for k in range(0, inner, 2 * w):
-            d.rectangle([bx + k, y, min(bx + k + w - 1, bx + inner - 1),
-                         y + half - 1], fill=0)
-        for k in range(0, bh - half, 2 * w):
-            d.rectangle([bx, y + half + k, bx + inner - 1,
-                         min(y + half + k + w - 1, y + bh - 1)], fill=0)
-    y += bh + px(0.010)
-    for i, w in enumerate(HATCH_PX):
-        tile = _text_tile(f"{w / dpi * 25400:.0f}", blab)
-        im.paste(tile, (int(hx + i * bw + inner / 2 - tile.width / 2), int(y)))
-    y += blab + px(0.016)
-
-    text(f"{dpi} dpi \u00b7 3\u2033 wafer \u00b7 A uncompensated, "
-         f"B {curve_label(settings)}", 0.050, y)
+    for s in ("Colour mode matters most: composite black from",
+              "four toners misregisters and blurs every edge.",
+              "K only keeps the mask sharp."):
+        y += line(s, 0.048, y) + px(0.020)
     return im
 
 
@@ -732,8 +1130,9 @@ def test_pattern_tiles(size_px, dpi, settings):
 
     The combined square is the one to expose first: a single wafer, a single
     exposure, and the two curves sit next to each other under identical
-    conditions.  The separate squares give the finer 21-step wedge when the
-    combined one has narrowed down where to look.
+    conditions, which answers which curve to use.  The separate squares carry
+    the same steps at roughly twice the area, so once a curve is chosen its
+    patches are big enough to put a reflectance probe on.
     """
     return [
         ("test-pattern-combined.png",
@@ -743,6 +1142,7 @@ def test_pattern_tiles(size_px, dpi, settings):
         ("test-pattern-compensated.png",
          make_test_pattern(size_px, dpi, list(make_lut(settings)),
                            curve_label(settings))),
+        ("print-settings.png", make_settings_card(size_px, dpi)),
     ]
 
 
@@ -772,15 +1172,29 @@ def process_folder(settings, log=print, progress=None, stop=None):
 
     out_dir = unique_dir(folder, settings["subfolder"])
     out_dir.mkdir(parents=True)
+
+    mirrored = bool(settings.get("mirror", True))
+    depth = 16 if int(settings.get("depth", 8)) == 16 else 8
+    if depth == 16 and not HAVE_NUMPY:
+        log("16-bit needs numpy; falling back to 8-bit.")
+        depth = 8
     lut = make_lut(settings)
 
-    shape = ("curve from points" if settings.get("points")
-             else f"gamma {float(settings.get('gamma', 2.0)):.2f}")
     log(f"{len(files)} image{'s' if len(files) != 1 else ''} found")
-    log(f"{shape}  \u00b7  "
+    log(f"{curve_label(settings)}  \u00b7  "
         + "  ".join(f"{x}\u2192{lut[round(x / 100 * 255)] / 255 * 100:.0f}"
                     for x in (25, 50, 80, 100))
-        + ("  \u00b7  inverted" if settings.get("invert") else ""))
+        + ("  \u00b7  inverted" if settings.get("invert") else "")
+        + (f"  \u00b7  16-bit" if depth == 16
+           else ("  \u00b7  dithered" if settings.get("dither", True) else ""))
+        + ("  \u00b7  mirrored" if mirrored else "  \u00b7  NOT mirrored"))
+    centering_settings = dict(settings, center_tones=True)
+    can_center = tone_center_enabled(centering_settings)
+    selected_images = set(settings.get("center_images", ()))
+    center_all = tone_center_enabled(settings)
+    if can_center and (center_all or selected_images):
+        target_tone = inverse_response(0.5, *fit_params(settings))
+        log(f"Tone centering: {target_tone:.0%} white target, subject to shadow protection.")
     log(f"Writing to {out_dir.name}{os.sep}")
     log("")
 
@@ -799,11 +1213,34 @@ def process_folder(settings, log=print, progress=None, stop=None):
             with Image.open(path) as src:
                 src.load()
                 dpi_tag = src.info.get("dpi")
-                out = remap(src, settings, invert, settings.get("grayscale", False))
+                exposure = settings.get("exposures", {}).get(str(path.absolute()), 0.0)
+                src = apply_exposure(src, exposure)
+                # Seed from the filename so dither is reproducible: the same
+                # input always yields the same mask, but neighbouring images
+                # do not share a noise pattern.
+                center_tones = can_center and (center_all or (
+                    selected_images and str(path.absolute()) in selected_images))
+                pivot = tone_pivot(src) if center_tones else None
+                image_settings = (dict(centering_settings, tone_pivot=pivot)
+                                  if center_tones else settings)
+                out = remap(src, image_settings, invert,
+                            settings.get("grayscale", False),
+                            depth, settings.get("dither", True),
+                            seed=zlib.crc32(path.name.encode()) & 0xFFFFFFFF)
             target = out_dir / (path.stem + "_tx" + ext)
-            out.save(target, **({"dpi": dpi_tag} if dpi_tag else {}))
+            (mirror_lr(out) if mirrored else out).save(
+                target, **({"dpi": dpi_tag} if dpi_tag else {}))
             written += 1
-            log(f"  {path.name}  \u2192  {target.name}")
+            detail = ""
+            if center_tones:
+                if pivot is None:
+                    detail = "  ·  too few midrange pixels to center"
+                else:
+                    median_code = make_lut(image_settings, invert)[round(pivot * 255)]
+                    detail = f"  ·  median {pivot:.0%} → {median_code / 255:.0%} white on film"
+            if exposure:
+                detail += f"  ·  exposure {exposure:+.1f} EV"
+            log(f"  {path.name}  \u2192  {target.name}{detail}")
         except Exception as exc:
             skipped += 1
             log(f"  {path.name}  skipped: {exc}")
@@ -836,14 +1273,17 @@ def process_folder(settings, log=print, progress=None, stop=None):
     if want_sheet and (tiles or settings.get("test_pattern")):
         log("")
         dpi = sheet_dpi_for(tiles, settings.get("sheet_dpi", "Auto"),
-                            settings.get("page", "Letter"))
+                            settings.get("page", "Letter"),
+                            settings.get("test_pattern", False))
         if settings.get("test_pattern"):
             size_px = int(round(TILE_IN * dpi))
             targets = test_pattern_tiles(size_px, dpi, settings)
             for fname, timg in targets:
-                timg.save(out_dir / fname, dpi=(dpi, dpi))
-            log(f"  test pattern: combined ({COMBINED_STEPS} steps) plus "
-                f"each curve alone ({WEDGE_STEPS} steps), line pairs "
+                flip = mirrored and fname not in NO_MIRROR_TILES
+                (mirror_lr(timg) if flip else timg).save(
+                    out_dir / fname, dpi=(dpi, dpi))
+            log(f"  test pattern: combined plus each curve alone, "
+                f"{WEDGE_STEPS} steps of {WEDGE_STEP}%, line pairs "
                 f"{HATCH_PX[0] / dpi * 25400:.0f}\u2013"
                 f"{HATCH_PX[-1] / dpi * 25400:.0f}\u00b5m")
             tiles = targets + tiles
@@ -856,7 +1296,8 @@ def process_folder(settings, log=print, progress=None, stop=None):
         gap = float(gap) if gap else None
         L = sheet_layout(page_name, dpi, margin, gap)
         pages = build_sheets(tiles, page_name, dpi, invert,
-                             settings.get("sheet_names", True), margin, gap)
+                             settings.get("sheet_names", True), margin, gap,
+                             mirrored)
         paths = save_sheets(pages, out_dir, dpi, settings.get("sheet_fmt", "PDF"))
         n = len(tiles)
         log(f"Print sheet: {len(pages)} page{'s' if len(pages) != 1 else ''}, "
@@ -865,6 +1306,9 @@ def process_folder(settings, log=print, progress=None, stop=None):
         log(f"  {L['clear_in']:.2f}\u2033 between squares  \u00b7  "
             f"margins {L['margin_x_in']:.2f}\u2033 side, "
             f"{L['margin_y_in']:.2f}\u2033 top and bottom")
+        if dpi != ENGINE_DPI:
+            log(f"  note: {dpi} dpi does not match the {ENGINE_DPI} dpi engine; "
+                f"fine detail will be resampled")
         for p in paths:
             log(f"  \u2192  {p.name}")
         for name, eff in low_res:
@@ -887,6 +1331,7 @@ def load_settings():
             if k in stored:
                 s[k] = stored[k]
         s["gamma"] = max(1.0, min(3.0, float(s["gamma"])))
+        s["curve"] = curve_mode(s)
     except Exception:
         pass
     return s
@@ -945,6 +1390,13 @@ def run_gui():
     pad = {"padx": 14, "pady": 6}
 
     folder_var = tk.StringVar(value=s["folder"])
+    curve_var = tk.StringVar(value=curve_mode(s))
+    mode_var = tk.StringVar(value="advanced" if s["advanced"] else "simple")
+    exposure_var = tk.DoubleVar(value=0)
+    exposure_label = tk.StringVar(value="0.0 EV")
+    status_var = tk.StringVar(value="")
+    exposures = dict(s["exposures"])
+    shadow_var = tk.BooleanVar(value=s["protect_shadows"])
     gamma_var = tk.DoubleVar(value=s["gamma"])
     gray_var = tk.BooleanVar(value=s["grayscale"])
     inv_var = tk.BooleanVar(value=s["invert"])
@@ -956,22 +1408,38 @@ def run_gui():
     sfmt_var = tk.StringVar(value=s["sheet_fmt"])
     snames_var = tk.BooleanVar(value=s["sheet_names"])
     test_var = tk.BooleanVar(value=s["test_pattern"])
+    dither_var = tk.BooleanVar(value=s.get("dither", True))
+    mirror_var = tk.BooleanVar(value=s.get("mirror", True))
+    depth_var = tk.StringVar(value="16-bit" if int(s.get("depth", 8)) == 16
+                             else "8-bit")
     pick_var = tk.StringVar(value="")
     count_var = tk.StringVar(value="")
     note_var = tk.StringVar(value="")
     gnum_var = tk.StringVar(value="")
 
-    state = {"thumb": None, "before_img": None, "before_bands": None,
-             "name": None, "job": None, "ready": False, "photos": {}}
+    state = {"thumb": None, "hist_src": None, "path": None, "job": None, "ready": False,
+             "photos": {}}
     W = {}          # widgets, filled in as they are built
     msgs = queue.Queue()
     stop_flag = threading.Event()
 
+    def active_curve():
+        return curve_var.get() if mode_var.get() == "advanced" else "linearize"
+
     def settings_now():
-        return {"gamma": float(gamma_var.get())}
+        return {"curve": active_curve(), "gamma": float(gamma_var.get()),
+                "protect_shadows": shadow_var.get(), "invert": inv_var.get(),
+                "grayscale": gray_var.get(), "dither": dither_var.get(),
+                "mirror": mirror_var.get(), "depth": 16 if depth_var.get() == "16-bit" else 8}
+
+    modes = ttk.Frame(root)
+    modes.pack(fill="x", **pad)
+    for label in ("Simple", "Advanced"):
+        ttk.Radiobutton(modes, text=label, value=label.lower(), variable=mode_var,
+                        command=lambda: update_mode()).pack(side="left", padx=(0, 12))
 
     # ---------------- 1. folder ----------------
-    box1 = ttk.LabelFrame(root, text="1.  Folder of images")
+    box1 = ttk.LabelFrame(root, text="Folder of images")
     box1.pack(fill="x", **pad)
     frow = ttk.Frame(box1)
     frow.pack(fill="x", padx=10, pady=(10, 2))
@@ -988,7 +1456,7 @@ def run_gui():
         anchor="w", padx=10, pady=(0, 8))
 
     # ---------------- 2. curve ----------------
-    box2 = ttk.LabelFrame(root, text="2.  Compensation")
+    box2 = ttk.LabelFrame(root, text="Compensation")
     box2.pack(fill="x", **pad)
     top = ttk.Frame(box2)
     top.pack(fill="x", padx=10, pady=(10, 8))
@@ -996,9 +1464,24 @@ def run_gui():
 
     left = ttk.Frame(top)
     left.grid(row=0, column=0, sticky="new")
+
+    mrow = ttk.Frame(left)
+    mrow.pack(fill="x", pady=(0, 2))
+    ttk.Label(mrow, text="Curve").pack(side="left", padx=(0, 12))
+    a_fit, c_fit = MEASURED_FIT
+    ttk.Radiobutton(mrow, text="Linearize — measured process",
+                    variable=curve_var, value="linearize",
+                    command=lambda: on_curve()).pack(side="left", padx=(0, 16))
+    ttk.Radiobutton(mrow, text="Gamma", variable=curve_var, value="gamma",
+                    command=lambda: on_curve()).pack(side="left")
+    ttk.Label(left, text=f"measured off wafers · a {a_fit:.2f}, c {c_fit:.2f} "
+                         f"· 550–700 nm",
+              font=mono, foreground=MUTED).pack(anchor="w", pady=(0, 8))
+
     srow = ttk.Frame(left)
     srow.pack(fill="x")
-    ttk.Label(srow, text="Strength").pack(side="left")
+    W["strength"] = ttk.Label(srow, text="Strength")
+    W["strength"].pack(side="left")
     W["scale"] = ttk.Scale(srow, from_=1.0, to=3.0, variable=gamma_var,
                            orient="horizontal")
     W["scale"].pack(side="left", fill="x", expand=True, padx=10)
@@ -1008,6 +1491,17 @@ def run_gui():
     ends.pack(fill="x", pady=(1, 6))
     ttk.Label(ends, text="none", font=mono, foreground=MUTED).pack(side="left")
     ttk.Label(ends, text="strongest", font=mono, foreground=MUTED).pack(side="right")
+
+    W["shadows"] = ttk.Checkbutton(left, text="Protect near-black tones",
+                                   variable=shadow_var, command=lambda: refresh_all())
+    W["shadows"].pack(anchor="w", pady=(0, 6))
+
+    def on_curve(*_):
+        gamma_on = curve_var.get() == "gamma"
+        W["scale"].configure(state="normal" if gamma_on else "disabled")
+        W["strength"].configure(state="normal" if gamma_on else "disabled")
+        W["shadows"].configure(state="disabled" if gamma_on else "normal")
+        refresh_all()
 
     W["ramp"] = tk.Canvas(left, height=22, highlightthickness=1,
                           highlightbackground="#8a8a8a", bg="#000")
@@ -1020,7 +1514,23 @@ def run_gui():
     ttk.Checkbutton(crow, text="Convert to grayscale", variable=gray_var,
                     command=lambda: refresh_all()).pack(side="left", padx=(0, 18))
     ttk.Checkbutton(crow, text="Invert", variable=inv_var,
-                    command=lambda: refresh_all()).pack(side="left")
+                    command=lambda: refresh_all()).pack(side="left", padx=(0, 18))
+    ttk.Checkbutton(crow, text="Mirror", variable=mirror_var,
+                    command=lambda: refresh_all()).pack(side="left", padx=(0, 18))
+    ttk.Checkbutton(crow, text="Dither", variable=dither_var,
+                    command=lambda: on_depth()).pack(side="left", padx=(0, 10))
+    W["depth"] = ttk.Combobox(crow, textvariable=depth_var, width=8,
+                              state="readonly", values=["8-bit", "16-bit"])
+    W["depth"].pack(side="left")
+
+    def on_depth(*_):
+        deep = depth_var.get() == "16-bit"
+        W["dither_cb"].configure(state="disabled" if deep else "normal")
+        refresh_all()
+
+    W["depth"].bind("<<ComboboxSelected>>", on_depth)
+    W["dither_cb"] = [c for c in crow.winfo_children()
+                      if c.winfo_class() == "TCheckbutton"][-1]
 
     right = ttk.Frame(top)
     right.grid(row=0, column=1, sticky="ne", padx=(16, 0))
@@ -1032,11 +1542,27 @@ def run_gui():
     # ---------------- preview ----------------
     box2b = ttk.LabelFrame(root, text="Preview")
     box2b.pack(fill="both", expand=True, **pad)
+    simple_tip = ttk.Label(
+        box2b,
+        text="Use the color preview to adjust each image like a normal photo.\n"
+             "The measured transfer curve handles the print correction.",
+        justify="left",
+    )
     vrow = ttk.Frame(box2b)
     vrow.pack(fill="x", padx=10, pady=(10, 6))
     ttk.Label(vrow, text="Image").pack(side="left")
     W["picker"] = ttk.Combobox(vrow, textvariable=pick_var, state="disabled")
     W["picker"].pack(side="left", fill="x", expand=True, padx=(10, 0))
+
+    erow = ttk.Frame(box2b)
+    erow.pack(fill="x", padx=10, pady=(0, 8))
+    ttk.Label(erow, text="Exposure").pack(side="left")
+    W["exposure"] = ttk.Scale(erow, from_=-2, to=2, variable=exposure_var,
+                              command=lambda _: change_exposure())
+    W["exposure"].pack(side="left", fill="x", expand=True, padx=10)
+    ttk.Label(erow, textvariable=exposure_label, width=9).pack(side="left")
+    W["reset_exposure"] = ttk.Button(erow, text="Reset", command=lambda: set_exposure(0))
+    W["reset_exposure"].pack(side="left")
 
     grid = ttk.Frame(box2b)
     grid.pack(fill="both", expand=True, padx=10, pady=(0, 12))
@@ -1056,11 +1582,12 @@ def run_gui():
         hist.pack(fill="x", pady=(6, 0))
         return img, hist
 
-    W["img_a"], W["hist_a"] = preview_cell(0, "Before")
-    W["img_b"], W["hist_b"] = preview_cell(1, "After  \u2014  what gets printed")
+    W["img_a"], W["hist_a"] = preview_cell(0, "Color preview")
+    W["img_b"], W["hist_b"] = preview_cell(1, "Print preview")
+    W["after_label"] = W["img_b"].master.winfo_children()[0]
 
     # ---------------- 3. output ----------------
-    box3 = ttk.LabelFrame(root, text="3.  Output")
+    box3 = ttk.LabelFrame(root, text="Output")
     box3.pack(fill="x", **pad)
     orow = ttk.Frame(box3)
     orow.pack(fill="x", padx=10, pady=(10, 2))
@@ -1102,13 +1629,14 @@ def run_gui():
 
     # ---------------- run ----------------
     box4 = ttk.Frame(root)
-    box4.pack(fill="both", expand=True, **pad)
+    box4.pack(fill="x", **pad)
     ctrl = ttk.Frame(box4)
     ctrl.pack(fill="x")
-    run_btn = ttk.Button(ctrl, text="Run")
+    run_btn = ttk.Button(ctrl, text="Export")
     run_btn.pack(side="left")
     bar = ttk.Progressbar(ctrl, mode="determinate")
     bar.pack(side="left", fill="x", expand=True, padx=12)
+    ttk.Label(ctrl, textvariable=status_var).pack(side="left")
 
     log_box = tk.Text(box4, height=6, font=mono, wrap="none", relief="flat",
                       background=PANEL_BG, foreground=PANEL_FG,
@@ -1190,79 +1718,124 @@ def run_gui():
         return ([hist[0:256], hist[256:512], hist[512:768]]
                 if len(img.getbands()) == 3 else [hist[0:256]])
 
-    def redraw_before():
-        show_image(W["img_a"], state["before_img"], "a")
-        draw_hist(W["hist_a"], state["before_bands"])
-
-    def redraw_after():
+    def redraw_previews():
+        state["job"] = None
         thumb = state["thumb"]
         if thumb is None:
+            show_image(W["img_a"], None, "a")
             show_image(W["img_b"], None, "b")
+            draw_hist(W["hist_a"], None)
             draw_hist(W["hist_b"], None)
             return
-        out = remap(thumb, settings_now(), inv_var.get(), gray_var.get())
-        if out.mode not in ("L", "RGB"):
-            out = out.convert("L")
-        show_image(W["img_b"], out, "b")
-        draw_hist(W["hist_b"], bands_of(out))
+        settings = settings_now()
+        deep = settings["depth"] == 16
+        kw = dict(invert=settings["invert"], grayscale=settings["grayscale"] or deep,
+                  depth=8, dither=(not deep) and settings["dither"], seed=0)
+        stops = exposures.get(str(state["path"]), 0.0)
+        adjusted = apply_exposure(thumb, stops)
+        show_image(W["img_a"], flatten(adjusted), "a")
+        pic = remap(adjusted, settings, **kw)
+        if pic.mode not in ("L", "RGB"):
+            pic = pic.convert("L")
+        if settings["mirror"]:
+            pic = mirror_lr(pic)
+        show_image(W["img_b"], pic, "b")
+        if mode_var.get() == "advanced":
+            big = apply_exposure(state["hist_src"], stops)
+            draw_hist(W["hist_a"], bands_of(flatten(big)))
+            draw_hist(W["hist_b"], bands_of(remap(big, settings, **kw)))
 
-    def schedule_after():
+    def schedule_preview():
         if state["job"] is not None:
-            try:
-                root.after_cancel(state["job"])
-            except Exception:
-                pass
-        state["job"] = root.after(90, redraw_after)
+            root.after_cancel(state["job"])
+        state["job"] = root.after(55, redraw_previews)
+
+    def change_exposure():
+        if state["path"] is None or state["thumb"] is None:
+            return
+        stops = round(exposure_var.get(), 1)
+        key = str(state["path"])
+        if stops:
+            exposures[key] = stops
+        else:
+            exposures.pop(key, None)
+        exposure_label.set(f"{stops:+.1f} EV" if stops else "0.0 EV")
+        schedule_preview()
+
+    def set_exposure(stops):
+        exposure_var.set(stops)
+        change_exposure()
+
+    def update_mode():
+        if mode_var.get() == "advanced":
+            simple_tip.pack_forget()
+            box2.pack(fill="x", before=box2b, **pad)
+            box3.pack(fill="x", before=box4, **pad)
+            for key in ("hist_a", "hist_b"):
+                W[key].pack(fill="x", pady=(6, 0))
+            log_box.pack(fill="x", pady=(10, 0))
+        else:
+            for widget in (box2, box3, W["hist_a"], W["hist_b"], log_box):
+                widget.pack_forget()
+            simple_tip.pack(anchor="w", padx=10, pady=(8, 0), before=vrow)
+        refresh_all()
 
     def refresh_all(*_):
         if not state["ready"]:
             return
-        g = float(gamma_var.get())
-        gnum_var.set(f"{g:.2f}")
-        lut = make_lut(settings_now(), inv_var.get())
-        note_var.set(
-            f"50% prints at {lut[128] / 255 * 100:.0f}%"
-            f"   \u00b7   80% at {lut[204] / 255 * 100:.0f}%"
-            f"   \u00b7   white 255 \u2192 {lut[255]}"
-            f"   \u00b7   254 \u2192 {lut[254]}"
-            f"   \u00b7   largest step "
-            f"{max(lut[i + 1] - lut[i] for i in range(255))} levels")
-        draw_ramp()
-        draw_curve()
-        schedule_after()
+        preview_state = "normal" if state["thumb"] is not None else "disabled"
+        W["exposure"].configure(state=preview_state)
+        W["reset_exposure"].configure(state=preview_state)
+        advanced = mode_var.get() == "advanced"
+        if advanced:
+            gnum_var.set(f"{float(gamma_var.get()):.2f}"
+                         if curve_var.get() == "gamma" else "—")
+            lut = make_lut(settings_now(), inv_var.get())
+            note_var.set(
+                f"50% prints at {lut[128] / 255 * 100:.0f}%"
+                f"   \u00b7   80% at {lut[204] / 255 * 100:.0f}%"
+                f"   \u00b7   white 255 \u2192 {lut[255]}"
+                f"   \u00b7   254 \u2192 {lut[254]}"
+                f"   \u00b7   largest step "
+                f"{max(abs(lut[i + 1] - lut[i]) for i in range(255))} levels")
+            draw_ramp()
+            draw_curve()
+        W["after_label"].configure(text="Print preview" + (
+            " (mirrored)" if mirror_var.get() else ""))
+        schedule_preview()
 
     gamma_var.trace_add("write", refresh_all)
 
     # ---------------- preview loading ----------------
     def load_preview(name):
-        state["name"] = name
-        if not name:
-            state["thumb"] = state["before_img"] = state["before_bands"] = None
-            redraw_before()
-            redraw_after()
+        path = (Path(folder_var.get().strip()) / name).absolute() if name else None
+        state["path"] = path
+        state["thumb"] = state["hist_src"] = None
+        stops = exposures.get(str(path), 0.0)
+        exposure_var.set(stops)
+        exposure_label.set(f"{stops:+.1f} EV" if stops else "0.0 EV")
+        refresh_all()
+        if path is None:
             return
-        path = Path(folder_var.get().strip()) / name
 
         def work():
             try:
                 with Image.open(path) as im:
-                    try:
-                        im.draft("RGB", (PREVIEW_PX, PREVIEW_PX))
-                    except Exception:
-                        pass
                     im.load()
                     t = im
                     if t.mode in ("I;16", "I;16B", "I;16L", "I", "F"):
-                        t = t.convert("L")
+                        t = Image.fromarray(deep_gray_codes(t)) if HAVE_NUMPY else t.convert("L")
                     elif t.mode == "P":
                         t = t.convert("RGBA" if "transparency" in t.info else "RGB")
                     elif t.mode not in ("L", "RGB", "RGBA", "LA"):
                         t = t.convert("RGB")
-                    t.thumbnail((PREVIEW_PX, PREVIEW_PX), Image.LANCZOS)
+                    big = t.copy()
+                    big.thumbnail((HIST_PX, HIST_PX), Image.LANCZOS)
                     t = t.copy()
-                msgs.put(("preview", (name, t)))
+                    t.thumbnail((PREVIEW_PX, PREVIEW_PX), Image.LANCZOS)
+                msgs.put(("preview", (path, t, big)))
             except Exception as exc:
-                msgs.put(("preview_failed", (name, str(exc))))
+                msgs.put(("preview_failed", (path, str(exc))))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1283,7 +1856,8 @@ def run_gui():
         if names:
             if pick_var.get() not in names:
                 pick_var.set(names[0])
-                load_preview(names[0])
+            if (Path(p) / pick_var.get()).absolute() != state["path"]:
+                load_preview(pick_var.get())
         else:
             pick_var.set("")
             load_preview("")
@@ -1313,25 +1887,21 @@ def run_gui():
                     done, total = payload
                     bar["maximum"], bar["value"] = total, done
                 elif kind == "preview":
-                    name, thumb = payload
-                    if name == state["name"]:
+                    path, thumb, big = payload
+                    if path == state["path"]:
                         state["thumb"] = thumb
-                        flat = flatten(thumb)
-                        state["before_img"] = flat
-                        state["before_bands"] = bands_of(flat)
-                        redraw_before()
-                        redraw_after()
+                        state["hist_src"] = big
+                        refresh_all()
                 elif kind == "preview_failed":
-                    name, err = payload
-                    if name == state["name"]:
-                        state["thumb"] = state["before_img"] = None
-                        state["before_bands"] = None
-                        redraw_before()
-                        redraw_after()
-                        log(f"Could not preview {name}: {err}", "dim")
+                    path, err = payload
+                    if path == state["path"]:
+                        state["thumb"] = state["hist_src"] = None
+                        refresh_all()
+                        log(f"Could not preview {path.name}: {err}", "dim")
                 elif kind == "finished":
-                    run_btn.config(text="Run", state="normal")
+                    run_btn.config(text="Export", state="normal")
                     bar["value"] = bar["maximum"]
+                    status_var.set("Export complete" if payload else "No images exported")
                     if payload:
                         try:
                             open_folder(payload)
@@ -1344,6 +1914,10 @@ def run_gui():
     def current():
         return {
             "folder": folder_var.get().strip(),
+            "curve": curve_var.get(),
+            "advanced": mode_var.get() == "advanced",
+            "exposures": dict(exposures),
+            "protect_shadows": bool(shadow_var.get()),
             "gamma": round(float(gamma_var.get()), 3),
             "grayscale": bool(gray_var.get()),
             "invert": bool(inv_var.get()),
@@ -1355,6 +1929,9 @@ def run_gui():
             "sheet_fmt": sfmt_var.get(),
             "sheet_names": bool(snames_var.get()),
             "test_pattern": bool(test_var.get()),
+            "dither": bool(dither_var.get()),
+            "mirror": bool(mirror_var.get()),
+            "depth": 16 if depth_var.get() == "16-bit" else 8,
         }
 
     def start():
@@ -1363,12 +1940,14 @@ def run_gui():
             messagebox.showwarning(APP_NAME, "Choose a folder of images first.")
             return
         save_settings(cfg)
+        cfg["curve"] = active_curve()
         log_box.configure(state="normal")
         log_box.delete("1.0", "end")
         log_box.configure(state="disabled")
         bar["value"] = 0
         stop_flag.clear()
         run_btn.config(text="Working\u2026", state="disabled")
+        status_var.set("Exporting…")
 
         def worker():
             out_dir, written, _ = process_folder(
@@ -1382,14 +1961,15 @@ def run_gui():
     run_btn.config(command=start)
 
     for key, fn in (("ramp", draw_ramp), ("curve", draw_curve),
-                    ("img_a", redraw_before), ("hist_a", redraw_before),
-                    ("img_b", schedule_after), ("hist_b", schedule_after)):
+                    ("img_a", schedule_preview), ("hist_a", schedule_preview),
+                    ("img_b", schedule_preview), ("hist_b", schedule_preview)):
         W[key].bind("<Configure>", lambda e, f=fn: f())
 
-    log("Choose a folder, set the strength, press Run.")
+    log("Choose a folder, select any image to adjust exposure, then export.")
     log("")
-    log("When printing: set the driver to no color adjustment and", "dim")
-    log("turn off toner saver, or it will undo this.", "dim")
+    log("Canon iR-ADV DX C5860i \u2014 driver settings:", "dim")
+    log("  media Transparency \u00b7 Black and White (K only) \u00b7 1200 dpi", "dim")
+    log("  colour adjustment off \u00b7 toner save off \u00b7 scaling 100%", "dim")
     if not HAVE_NUMPY:
         log("", "dim")
         log("numpy not installed \u2014 16-bit files drop to 8-bit.", "dim")
@@ -1403,6 +1983,8 @@ def run_gui():
     root.after(80, drain)
     state["ready"] = True
     sheet_toggle()
+    on_curve()
+    update_mode()
     refresh_folder()
     root.after(60, refresh_all)
     root.mainloop()
@@ -1415,21 +1997,40 @@ def run_gui():
 def main():
     ap = argparse.ArgumentParser(description=APP_NAME)
     ap.add_argument("--folder", help="folder of images; omit to open the window")
+    ap.add_argument("--curve", choices=["linearize", "gamma"],
+                    default=DEFAULTS["curve"],
+                    help="linearize inverts the measured process response "
+                         "(default); gamma uses --gamma instead")
     ap.add_argument("--gamma", type=float, default=DEFAULTS["gamma"],
-                    help="compensation strength (default 2.0)")
-    ap.add_argument("--points", help="measured curve as in:out pairs, e.g. "
-                                     "'0:0,50:25,80:65,100:100'; overrides --gamma")
+                    help="compensation strength for --curve gamma (default 2.0)")
+    ap.add_argument("--center-tones", action="store_true",
+                    help="with Linearize, center each image's midrange median "
+                         "on the measured response midpoint")
+    ap.add_argument("--no-shadow-protection", action="store_true",
+                    help="apply the full Linearize correction near black")
+    ap.add_argument("--fit", nargs=2, type=float, metavar=("A", "C"),
+                    help=f"override the measured fit for --curve linearize "
+                         f"(default {MEASURED_FIT[0]:.3f} {MEASURED_FIT[1]:.3f})")
+    ap.add_argument("--points", help="curve as in:out pairs, e.g. "
+                                     "'0:0,50:25,80:65,100:100'; overrides --curve")
     ap.add_argument("--grayscale", action="store_true")
     ap.add_argument("--invert", action="store_true")
     ap.add_argument("--subfolder", default=DEFAULTS["subfolder"])
     ap.add_argument("--format", choices=["PNG", "TIFF"], default=DEFAULTS["fmt"])
     ap.add_argument("--no-sheet", action="store_true", help="skip the print sheet")
     ap.add_argument("--page", choices=list(PAGES), default="Letter")
-    ap.add_argument("--sheet-dpi", default="Auto",
-                    choices=["Auto", "300", "600", "1200"])
+    ap.add_argument("--sheet-dpi", default="1200",
+                    choices=["Auto", "300", "600", "1200"],
+                    help="sheet resolution; 1200 matches the engine natively")
     ap.add_argument("--sheet-format", choices=["PDF", "PNG"], default="PDF")
     ap.add_argument("--no-sheet-names", action="store_true",
                     help="leave filenames off the sheet")
+    ap.add_argument("--no-mirror", action="store_true",
+                    help="do not reverse; only for contact toner-side up")
+    ap.add_argument("--no-dither", action="store_true",
+                    help="skip dither; leaves a comb in the histogram")
+    ap.add_argument("--16-bit", dest="deep", action="store_true",
+                    help="write 16-bit grayscale, no quantisation at all")
     ap.add_argument("--test-pattern", action="store_true",
                     help="add the exposure target to the sheet, raw and curved")
     ap.add_argument("--margin", type=float, default=MARGIN_IN,
@@ -1445,7 +2046,11 @@ def main():
 
     try:
         _, written, _ = process_folder({
-            "folder": args.folder, "gamma": args.gamma,
+            "folder": args.folder, "curve": args.curve, "gamma": args.gamma,
+            "center_tones": args.center_tones,
+            "protect_shadows": not args.no_shadow_protection,
+            "fit_a": args.fit[0] if args.fit else None,
+            "fit_c": args.fit[1] if args.fit else None,
             "points": parse_points(args.points) if args.points else None,
             "grayscale": args.grayscale, "invert": args.invert,
             "subfolder": args.subfolder, "fmt": args.format,
@@ -1454,6 +2059,8 @@ def main():
             "sheet_names": not args.no_sheet_names,
             "margin": args.margin, "gap": args.gap,
             "test_pattern": args.test_pattern,
+            "dither": not args.no_dither, "depth": 16 if args.deep else 8,
+            "mirror": not args.no_mirror,
         })
     except BrokenPipeError:
         # output was piped into something that stopped reading, e.g. `| head`
