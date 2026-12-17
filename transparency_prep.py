@@ -1260,6 +1260,8 @@ def process_folder(settings, log=print, progress=None, stop=None):
                         sq = sq.point(lambda v: v * (1.0 / 257), mode="L")
                 elif sq.mode not in ("L", "RGB"):
                     sq = sq.convert("RGB")
+                if settings.get("sheet_grayscale") and sq.mode != "L":
+                    sq = sq.convert("L")
                 tiles.append((path.name, sq))
                 eff = sq.width / TILE_IN
                 if eff < 300:
@@ -1735,7 +1737,7 @@ def run_gui():
         adjusted = apply_exposure(thumb, stops)
         show_image(W["img_a"], flatten(adjusted), "a")
         pic = remap(adjusted, settings, **kw)
-        if pic.mode not in ("L", "RGB"):
+        if (mode_var.get() == "simple" and sheet_var.get()) or pic.mode not in ("L", "RGB"):
             pic = pic.convert("L")
         if settings["mirror"]:
             pic = mirror_lr(pic)
@@ -1941,6 +1943,7 @@ def run_gui():
             return
         save_settings(cfg)
         cfg["curve"] = active_curve()
+        cfg["sheet_grayscale"] = not cfg["advanced"]
         log_box.configure(state="normal")
         log_box.delete("1.0", "end")
         log_box.configure(state="disabled")
